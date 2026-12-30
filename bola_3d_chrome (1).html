@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bola 3D IA Real (Chrome)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: #0b0c10; color: #f3f4f6; font-family: system-ui, sans-serif; overflow: hidden; }
+    #hud {
+      position: fixed; top: 12px; left: 12px; right: 12px; z-index: 10;
+      display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; pointer-events: none;
+    }
+    .box {
+      pointer-events: auto; background: rgba(15, 17, 26, 0.88); border: 1px solid #2d324d;
+      border-radius: 10px; padding: 8px 12px; font-size: 12px;
+    }
+    #panel {
+      position: fixed; bottom: 12px; left: 12px; right: 12px; z-index: 10;
+      max-width: 560px; display: flex; flex-direction: column; gap: 8px;
+    }
+    #log {
+      background: rgba(15, 17, 26, 0.92); border: 1px solid #2d324d; border-radius: 10px;
+      padding: 10px; font-size: 13px; max-height: 140px; overflow-y: auto; line-height: 1.4;
+    }
+    .row { display: flex; gap: 6px; }
+    input {
+      flex: 1; padding: 10px 12px; border-radius: 8px; border: 1px solid #3a4063;
+      background: #141724; color: #fff; font-size: 14px;
+    }
+    button {
+      padding: 10px 12px; border-radius: 8px; border: 0; background: #6d4aff;
+      color: #fff; font-weight: 600; font-size: 13px; cursor: pointer;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.sec { background: #262b42; }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="hud">
+    <div class="box" id="status">Motor: sin cargar | Ánimo: curioso | Objetos: 0</div>
+    <div class="box" style="display:flex; gap:6px; flex-wrap:wrap;">
+      <button class="sec" id="loadWebGpu" style="padding:5px 9px;">Cargar WebLLM</button>
+      <button class="sec" id="loadOnnx" style="padding:5px 9px;">Cargar ONNX</button>
+      <button class="sec" id="clearWorld" style="padding:5px 9px;">Limpiar mundo</button>
+    </div>
+  </div>
+
+  <div id="panel">
+    <div id="log">Carga un motor real arriba (WebLLM o ONNX). Sin motor cargado no hay respuestas.</div>
+    <div class="row">
+      <input id="input" placeholder="Escribe algo..." autocomplete="off" />
+      <button id="send" disabled>Enviar</button>
+    </div>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'three';
+
+    const BOUND = 30;
+    const WORLD_KEY = 'chrome_bola3d_mundo_v1';
+    const CHAT_KEY = 'chrome_bola3d_chat_v1';
+
+    const moodColors = {
+      curioso: 0x7c5cff,
+      activo: 0xff5a36,
+      calma: 0x38bdf8,
+      caos: 0xf59e0b
+    };
+
+    const world = JSON.parse(localStorage.getItem(WORLD_KEY)) || { mood: 'curioso', objects: [] };
+    let chatHistory = JSON.parse(localStorage.getItem(CHAT_KEY)) || [
+      { role: 'system', content: 'Eres una bola 3D autónoma. Responde en español, corto y directo.' }
+    ];
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color('#0b0c10');
+    scene.fog = new THREE.FogExp2('#0b0c10', 0.016);
+
+    const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.1, 220);
+    camera.position.set(0, 18, 28);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    document.body.appendChild(renderer.domElement);
+
+    scene.add(new THREE.HemisphereLight(0xa5b4fc, 0x181b28, 1.15));
+    const dir = new THREE.DirectionalLight(0xffffff, 1.25);
+    dir.position.set(14, 24, 12);
+    scene.add(dir);
+
+    const floor = new THREE.Mesh(
+      new THREE.PlaneGeometry(BOUND * 2, BOUND * 2),
+      new THREE.MeshStandardMaterial({ color: 0x151824, roughness: 0.85 })
+    );
+    floor.rotation.x = -Math.PI / 2;
+    scene.add(floor);
+
+    const grid = new THREE.GridHelper(BOUND * 2, 30, 0x3b426b, 0x22273d);
+    grid.position.y = 0.02;
+    scene.add(grid);
+
+    const boundsLine = new THREE.LineSegments(
+      new THREE.EdgesGeometry(new THREE.BoxGeometry(BOUND * 2, 2.4, BOUND * 2)),
+      new THREE.LineBasicMaterial({ color: 0x6d4aff })
+    );
+    boundsLine.position.y = 1.2;
+    scene.add(boundsLine);
+
+    const ballMat = new THREE.MeshStandardMaterial({ color: moodColors[world.mood] || 0x7c5cff, roughness: 0.3 });
+    const ball = new THREE.Mesh(new THREE.SphereGeometry(1.35, 32, 32), ballMat);
+    ball.position.set(0, 1.35, 0);
+    scene.add(ball);
+
+    const objectsGroup = new THREE.Group();
+    scene.add(objectsGroup);
+
+    function addObjectToScene(obj) {
+      let geo;
+      if (obj.type === 'torus') geo = new THREE.TorusGeometry(0.9, 0.28, 12, 24);
+      else if (obj.type === 'cone') geo = new THREE.ConeGeometry(0.95, 2.2, 16);
+      else geo = new THREE.BoxGeometry(1.5, 1.5, 1.5);
+      const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: obj.color, roughness: 0.45 }));
+      mesh.position.set(obj.x, obj.y, obj.z);
+      objectsGroup.add(mesh);
+    }
+    world.objects.forEach(addObjectToScene);
+
+    const statusEl = document.getElementById('status');
+    const logEl = document.getElementById('log');
+    const inputEl = document.getElementById('input');
+    const sendBtn = document.getElementById('send');
+
+    let engineType = null;
+    let webllmEngine = null;
+    let onnxGenerator = null;
+    let engineName = 'sin cargar';
+
+    function updateStatus() {
+      statusEl.textContent = `Motor: ${engineName} | Ánimo: ${world.mood} | Objetos: ${world.objects.length}`;
+    }
+
+    function appendLog(who, text) {
+      const p = document.createElement('div');
+      p.textContent = `${who}: ${text}`;
+      logEl.appendChild(p);
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function saveAll() {
+      localStorage.setItem(WORLD_KEY, JSON.stringify(world));
+      localStorage.setItem(CHAT_KEY, JSON.stringify(chatHistory.slice(-20)));
+      updateStatus();
+    }
+
+    function spawnProgressiveObject(promptText) {
+      const lower = promptText.toLowerCase();
+      if (lower.includes('calma') || lower.includes('paz')) world.mood = 'calma';
+      else if (lower.includes('rapido') || lower.includes('corre') || lower.includes('furia')) world.mood = 'activo';
+      else if (lower.includes('caos') || lower.includes('rompe')) world.mood = 'caos';
+      else world.mood = 'curioso';
+
+      const types = ['box', 'torus', 'cone'];
+      const obj = {
+        type: types[world.objects.length % types.length],
+        color: moodColors[world.mood],
+        x: (Math.random() * 2 - 1) * (BOUND - 3),
+        y: 1.15,
+        z: (Math.random() * 2 - 1) * (BOUND - 3)
+      };
+      world.objects.push(obj);
+      addObjectToScene(obj);
+      saveAll();
+    }
+
+    document.getElementById('loadWebGpu').addEventListener('click', async () => {
+      if (!navigator.gpu) {
+        appendLog('Error', 'Este Chrome no expone WebGPU en tu dispositivo.');
+        return;
+      }
+      engineName = 'cargando WebLLM...';
+      updateStatus();
+      try {
+        const webllm = await import('https://esm.run/@mlc-ai/web-llm');
+        const modelId = 'SmolLM2-135M-Instruct-q0f16-MLC';
+        webllmEngine = await webllm.CreateMLCEngine(modelId, {
+          initProgressCallback: (report) => {
+            engineName = `WebLLM (${Math.round((report.progress || 0) * 100)}%)`;
+            updateStatus();
+          }
+        });
+        engineType = 'webllm';
+        onnxGenerator = null;
+        engineName = 'WebLLM listo';
+        sendBtn.disabled = false;
+        updateStatus();
+        appendLog('Sistema', 'WebLLM cargado en GPU.');
+      } catch (err) {
+        engineName = 'falló WebLLM';
+        updateStatus();
+        appendLog('Error WebLLM', `${err.name}: ${err.message}`);
+      }
+    });
+
+    document.getElementById('loadOnnx').addEventListener('click', async () => {
+      engineName = 'cargando ONNX...';
+      updateStatus();
+      try {
+        const tf = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.0.0');
+        onnxGenerator = await tf.pipeline('text-generation', 'HuggingFaceTB/SmolLM2-135M-Instruct', {
+          dtype: 'q4f16'
+        });
+        engineType = 'onnx';
+        webllmEngine = null;
+        engineName = 'ONNX listo';
+        sendBtn.disabled = false;
+        updateStatus();
+        appendLog('Sistema', 'Transformers.js ONNX cargado.');
+      } catch (err) {
+        engineName = 'falló ONNX';
+        updateStatus();
+        appendLog('Error ONNX', `${err.name}: ${err.message}`);
+      }
+    });
+
+    async function askRealModel(userText) {
+      chatHistory.push({ role: 'user', content: userText });
+      if (engineType === 'webllm' && webllmEngine) {
+        const res = await webllmEngine.chat.completions.create({
+          messages: chatHistory.slice(-10),
+          max_tokens: 80,
+          temperature: 0.75
+        });
+        return res.choices[0].message.content;
+      }
+      if (engineType === 'onnx' && onnxGenerator) {
+        const res = await onnxGenerator(chatHistory.slice(-10), {
+          max_new_tokens: 60,
+          temperature: 0.75,
+          do_sample: true
+        });
+        const last = res[0].generated_text.at(-1);
+        return last && last.content ? last.content : String(res[0].generated_text);
+      }
+      throw new Error('No hay motor cargado.');
+    }
+
+    async function sendMessage() {
+      const text = inputEl.value.trim();
+      if (!text || !engineType) return;
+      inputEl.value = '';
+      sendBtn.disabled = true;
+      appendLog('Tú', text);
+      spawnProgressiveObject(text);
+      try {
+        const reply = await askRealModel(text);
+        chatHistory.push({ role: 'assistant', content: reply });
+        saveAll();
+        appendLog('Bola', reply);
+      } catch (err) {
+        appendLog('Error', `${err.name}: ${err.message}`);
+      } finally {
+        sendBtn.disabled = false;
+      }
+    }
+
+    sendBtn.addEventListener('click', sendMessage);
+    inputEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') sendMessage(); });
+
+    document.getElementById('clearWorld').addEventListener('click', () => {
+      localStorage.removeItem(WORLD_KEY);
+      localStorage.removeItem(CHAT_KEY);
+      location.reload();
+    });
+
+    const vel = new THREE.Vector3(0.14, 0, 0.1);
+    let t = 0;
+    function animate() {
+      requestAnimationFrame(animate);
+      t += 0.03;
+      ballMat.color.lerp(new THREE.Color(moodColors[world.mood] || 0x7c5cff), 0.05);
+
+      const mult = world.mood === 'activo' ? 1.8 : world.mood === 'calma' ? 0.55 : 1.1;
+      ball.position.x += vel.x * mult;
+      ball.position.z += vel.z * mult;
+      ball.position.y = 1.35 + Math.abs(Math.sin(t * 2)) * 0.65;
+
+      if (Math.abs(ball.position.x) > BOUND - 1.6) vel.x *= -1;
+      if (Math.abs(ball.position.z) > BOUND - 1.6) vel.z *= -1;
+
+      camera.position.lerp(new THREE.Vector3(ball.position.x * 0.55, 16, ball.position.z * 0.55 + 24), 0.03);
+      camera.lookAt(ball.position.x, 1, ball.position.z);
+      renderer.render(scene, camera);
+    }
+    updateStatus();
+    animate();
+
+    addEventListener('resize', () => {
+      camera.aspect = innerWidth / innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(innerWidth, innerHeight);
+    });
+  </script>
+</body>
+</html>
